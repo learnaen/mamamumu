@@ -1236,6 +1236,10 @@
         <label for="annivInput">Tanggal Mulai Jadian</label>
         <input type="date" id="annivInput" />
       </div>
+      <div class="field">
+        <label for="syncUrlInput">Link Sync Otomatis (Google Apps Script / Firebase)</label>
+        <input type="url" id="syncUrlInput" placeholder="https://script.google.com/macros/s/.../exec" />
+      </div>
       <div style="display:flex; gap:10px; justify-content:center; margin-top:16px;">
         <button type="button" class="soft-btn" id="closeDateModalBtn">Batal</button>
         <button type="button" class="cute-btn" id="saveDateBtn">Simpan</button>
@@ -1559,8 +1563,91 @@
 
     const DEFAULT_LETTER = "makasih ya cantikku istrikuu udah selalu sabar nungguin kita ketemu lagi. biarpun sekarang masih kerasa lamaa, aku selalu senang tiap kali kita chattan, kirim kabar dll tauu. jaga kesehatan ya byby, jangan lupa istirahat, ubah pola tidur, dan salam sayang buat mumu yaa mama mumuu hehe. tungguin suamimu ini datang lagi ke medan bulan april ya istriku cantik ♡";
 
+    // Tempel URL Web App Google Apps Script atau Firebase Realtime DB di sini biar otomatis sinkron di HP Arya & Helena
+    const CLOUD_SYNC_URL = "https://script.google.com/macros/s/AKfycbyP7EJ7SD89AC65HRrgepf_tms8INk7RkjTa4MJW1Mc05UpI0fMKibw-rZ-F-OMNKt5eQ/exec";
+    let isPullingSync = false;
+    let lastSyncAt = 0;
+    let syncPushTimer = null;
+
     function loadStore(k, fb) { try { const v = localStorage.getItem(k); return v ? JSON.parse(v) : JSON.parse(JSON.stringify(fb)); } catch (e) { return JSON.parse(JSON.stringify(fb)); } }
-    function saveStore(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) {} }
+    function saveStore(k, v) {
+      try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) {}
+      if (!isPullingSync && k !== "helena_v8_syncUrl") {
+        lastSyncAt = Date.now();
+        scheduleSyncPush();
+      }
+    }
+    function getSyncUrl() {
+      const saved = loadStore("helena_v8_syncUrl", "");
+      return (CLOUD_SYNC_URL || saved || "").trim();
+    }
+    function isFirebaseUrl(u) {
+      return /firebaseio\.com|firebasedatabase\.app/i.test(u);
+    }
+    function collectSyncPayload() {
+      return {
+        updatedAt: lastSyncAt || Date.now(),
+        reunionDate, annivDate, datePlan, voteCats, prepItems,
+        letterTextVal, donePlans, votes, prepDone
+      };
+    }
+    function applyRemoteState(data) {
+      if (!data || typeof data !== "object") return;
+      const remoteTs = Number(data.updatedAt || 0);
+      if (remoteTs && remoteTs <= lastSyncAt) return;
+      isPullingSync = true;
+      try {
+        if (data.reunionDate) { reunionDate = data.reunionDate; saveStore("helena_v8_reunion", reunionDate); }
+        if (data.annivDate) { annivDate = data.annivDate; saveStore("helena_v8_anniv", annivDate); }
+        if (data.datePlan) { datePlan = data.datePlan; saveStore("helena_v8_datePlan", datePlan); }
+        if (Array.isArray(data.voteCats)) { voteCats = data.voteCats; saveStore("helena_v8_voteCats", voteCats); }
+        if (Array.isArray(data.prepItems)) { prepItems = data.prepItems; saveStore("helena_v8_prepItems", prepItems); }
+        if (typeof data.letterTextVal === "string") { letterTextVal = data.letterTextVal; saveStore("helena_v8_letter", letterTextVal); }
+        if (data.donePlans && typeof data.donePlans === "object") { donePlans = data.donePlans; saveStore("helena_v8_plans", donePlans); }
+        if (data.votes && typeof data.votes === "object") { votes = data.votes; saveStore("helena_v8_votes", votes); }
+        if (data.prepDone && typeof data.prepDone === "object") { prepDone = data.prepDone; saveStore("helena_v8_prep", prepDone); }
+        if (remoteTs) lastSyncAt = remoteTs;
+        renderDayTabs(); renderDayContent(); renderVotes(); renderPrep(); updateTimers();
+        const lt = document.getElementById("letterText");
+        if (lt && !editMode) lt.textContent = letterTextVal;
+      } finally {
+        isPullingSync = false;
+      }
+    }
+    async function syncPushNow() {
+      const url = getSyncUrl();
+      if (!url) return;
+      const payload = collectSyncPayload();
+      try {
+        if (isFirebaseUrl(url)) {
+          const ep = url.replace(/\/$/, "") + "/mamamumu.json";
+          await fetch(ep, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) });
+        } else {
+          await fetch(url, { method: "POST", redirect: "follow", headers: { "Content-Type": "text/plain;charset=utf-8" }, body: JSON.stringify(payload) });
+        }
+      } catch (e) {}
+    }
+    function scheduleSyncPush() {
+      if (!getSyncUrl()) return;
+      clearTimeout(syncPushTimer);
+      syncPushTimer = setTimeout(syncPushNow, 450);
+    }
+    async function syncPullNow() {
+      const url = getSyncUrl();
+      if (!url) return;
+      try {
+        const ep = isFirebaseUrl(url) ? (url.replace(/\/$/, "") + "/mamamumu.json") : url;
+        const res = await fetch(ep, { cache: "no-store", redirect: "follow" });
+        if (!res.ok) return;
+        const data = await res.json();
+        if (data && data.updatedAt) {
+          applyRemoteState(data);
+        } else if (!data || !data.updatedAt) {
+          lastSyncAt = Date.now();
+          syncPushNow();
+        }
+      } catch (e) {}
+    }
     function esc(s) { return String(s || "").replace(/[&<>"']/g, c => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[c])); }
 
     let currentSlide = 0;
@@ -2258,6 +2345,7 @@
     document.getElementById("openDateModalBtn").addEventListener("click", () => {
       document.getElementById("reunionInput").value = reunionDate;
       document.getElementById("annivInput").value = annivDate;
+      document.getElementById("syncUrlInput").value = getSyncUrl();
       dateModal.classList.add("open");
     });
     document.getElementById("closeDateModalBtn").addEventListener("click", () => dateModal.classList.remove("open"));
@@ -2265,8 +2353,11 @@
     document.getElementById("saveDateBtn").addEventListener("click", () => {
       const r = document.getElementById("reunionInput").value;
       const a = document.getElementById("annivInput").value;
+      const su = (document.getElementById("syncUrlInput").value || "").trim();
+      saveStore("helena_v8_syncUrl", su);
       if (r) { reunionDate = r; saveStore("helena_v8_reunion", reunionDate); }
       if (a) { annivDate = a; saveStore("helena_v8_anniv", annivDate); }
+      if (su) syncPullNow();
       updateTimers();
       dateModal.classList.remove("open");
       showToast("Patokan tanggal tersimpan ♡");
@@ -2306,6 +2397,9 @@
     renderStack();
     updateTimers();
     setInterval(updateTimers, 1000);
+    syncPullNow();
+    setInterval(syncPullNow, 12000);
+    document.addEventListener("visibilitychange", () => { if (!document.hidden) syncPullNow(); });
   </script>
 </body>
 </html>
